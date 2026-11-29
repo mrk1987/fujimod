@@ -296,6 +296,9 @@ struct State {
     interrupt_changed: Vec<bool>,
     released: Vec<bool>,
     release_state_changed: bool,
+    /// An interrupt input, a reset or a processor deadline changed since the
+    /// last pin push. Host-only: a push with this clear changes nothing.
+    pins_dirty: bool,
     waiting: Vec<bool>,
     /// Released cores that wait in WFI until an SGI is pending for them (see factory).
     parked_until_sgi: Vec<bool>,
@@ -407,6 +410,16 @@ impl Settled {
         self.pass = false;
         self.armed = false;
         self.idle = None;
+    }
+    /// The fixed-point record, to restore after an access that changed
+    /// nothing it covers.
+    #[inline]
+    fn record(&self) -> (bool, bool, u64, Option<usize>) {
+        (self.pass, self.armed, self.until, self.idle)
+    }
+    #[inline]
+    fn restore(&mut self, (pass, armed, until, idle): (bool, bool, u64, Option<usize>)) {
+        (self.pass, self.armed, self.until, self.idle) = (pass, armed, until, idle);
     }
     /// Whether to recompute this skipped call.
     #[inline]
@@ -766,6 +779,7 @@ impl Board {
             interrupt_changed: vec![false; n],
             released,
             release_state_changed: false,
+            pins_dirty: true,
             waiting: vec![false; n],
             parked_until_sgi: vec![false; n],
             waiting_event: vec![false; n],
@@ -3418,6 +3432,8 @@ impl State {
                         continue;
                     }
                     self.processor_deadlines[core] = None;
+                    // An architectural timer output may change at its deadline.
+                    self.pins_dirty = true;
                     if let Some(p) = self.mprofile[core].as_mut() {
                         p.tick(self.timeline.now())?;
                     } else if self.aprofile[core].is_none() {
@@ -3453,6 +3469,7 @@ impl State {
             interrupt_changed,
             released,
             release_state_changed,
+            pins_dirty,
             waiting,
             error,
             records,
@@ -3484,6 +3501,7 @@ impl State {
             interrupt_changed,
             released,
             release_state_changed,
+            pins_dirty,
             waiting,
             error,
             records,
@@ -3526,6 +3544,7 @@ impl State {
         Ok(result)
     }
     fn push_pins(&mut self, cpus: &[Rc<dyn Cpu>]) -> Result<bool, String> {
+        self.pins_dirty = false;
         let mut changed = false;
         // Whether this push left every value it touches as it found it. A
         // concurrent window changes these values from other threads, so only
@@ -3790,6 +3809,7 @@ impl State {
         if let Some(guard) = self.device_guard.as_mut() {
             guard.mmio(address, size, value.is_some())?;
         }
+        let settled = self.settled.record();
         self.settled.clear();
         // Block execution: a device access is the last instruction of its
         // block, so the whole block has been entered.
@@ -3852,10 +3872,37 @@ impl State {
         self.memory_access = false;
         let result = result?;
         self.refresh_deadlines()?;
-        self.refresh_processors()?;
+        // An M-profile core's device access changes pins and processor
+        // deadlines only through an interrupt input, a reset or a fired
+        // processor deadline; otherwise both stay as the last push left
+        // them, and a settled record from before the access still holds.
+        let quiet = self.mprofile[core].is_some()
+            && settled.1
+            && !self.pins_dirty
+            && !self.release_state_changed
+            && self.core_interrupts.iter().all(Option::is_none);
+        if !quiet {
+            self.refresh_processors()?;
+        }
         self.due(cpus)?;
-        self.push_pins(cpus)?;
-        self.settle_after_pin_push(core)?;
+        if !quiet || self.pins_dirty {
+            if quiet {
+                self.refresh_processors()?;
+            }
+            self.push_pins(cpus)?;
+            self.settle_after_pin_push(core)?;
+        } else {
+            // Pins, processor deadlines and the pending scan are as the
+            // record found them.
+            self.settled.restore(settled);
+            if self.settled.idle != Some(core)
+                && !self.decoders.pending()
+                && let Some(p) = self.mprofile[core].as_mut()
+                && !p.pending()
+            {
+                self.settled.idle = Some(core);
+            }
+        }
         if value.is_none() {
             self.poll_round(&*cpus[core], core, pc & !1, address, size, result, poll)?;
             self.poll_round_a64(&*cpus[core], core, pc, address, size, result, poll64)?;
@@ -4176,6 +4223,7 @@ struct Services<'a> {
     interrupt_changed: &'a mut [bool],
     released: &'a mut [bool],
     release_state_changed: &'a mut bool,
+    pins_dirty: &'a mut bool,
     waiting: &'a mut [bool],
     error: &'a mut Option<String>,
     records: &'a mut Vec<Record>,
@@ -4264,6 +4312,7 @@ impl Host for Services<'_> {
         self.remember(r);
     }
     fn set_irq(&mut self, line: u32, level: bool) {
+        *self.pins_dirty = true;
         let r = self
             .interrupts
             .as_mut()
@@ -4272,6 +4321,7 @@ impl Host for Services<'_> {
         self.remember(r);
     }
     fn pulse_irq(&mut self, line: u32) {
+        *self.pins_dirty = true;
         let r = self
             .interrupts
             .as_mut()
@@ -4280,6 +4330,7 @@ impl Host for Services<'_> {
         self.remember(r);
     }
     fn raise_irq(&mut self, cpu: usize, line: u32) -> Result<(), String> {
+        *self.pins_dirty = true;
         if let Some(Some(controller)) = self.core_interrupts.get(cpu) {
             controller.inputs.pulse(line)?;
             if let Some((limit, rows)) = self.irq_observations.as_mut()
@@ -4303,6 +4354,7 @@ impl Host for Services<'_> {
         self.set_core_irq(cpu, line, true)
     }
     fn set_core_irq(&mut self, cpu: usize, line: u32, level: bool) -> Result<(), String> {
+        *self.pins_dirty = true;
         if let Some(Some(controller)) = self.core_interrupts.get(cpu) {
             controller.inputs.level(line, level)?;
             if let Some((limit, rows)) = self.irq_observations.as_mut()
@@ -4323,6 +4375,7 @@ impl Host for Services<'_> {
             .set_ppi(cpu, line as usize, level)
     }
     fn reset_core(&mut self, cpu: usize, asserted: bool) -> Result<(), String> {
+        *self.pins_dirty = true;
         let r = self
             .released
             .get_mut(cpu)
