@@ -57,6 +57,14 @@ impl Profile {
             owner: Some(owner),
         }
     }
+    pub(super) fn restore_checkpoint(&mut self, saved: &Self) {
+        // The owner is attached to the receiving board's exclusive monitor.
+        *self = Self {
+            owner: self.owner,
+            ..saved.clone()
+        };
+    }
+
     fn cycles(&self, now: u64) -> u32 {
         if self.pmcr & 1 == 0 || !self.enabled {
             return self.counter;
@@ -400,6 +408,70 @@ mod tests {
     #[test]
     fn a_same_value_peer_store_fails_every_exclusive_width() {
         check_peer_store(["unicorn", "unicorn"]);
+    }
+
+    #[test]
+    fn portable_checkpoint_resumes_armv7a_exclusive_pair() {
+        use fujimod_emulator_devices::checkpoint::Checkpoint;
+
+        let definition = json!({
+            "processors":[{"model":"cortex-a7","released":true,"mprofile":null,"rprofile":null,
+                "registers":[["Pc",0x1000],["Pstate",0xd3],[{"Arm32":{"R":2}},0x2000]]}],
+            "ram":[{"base":0,"size":0x3000}],
+            "mappings":[{"core":0,"address":0,"physical":0,"size":0x3000,"permissions":7}],
+            "dma_mappings":[{"address":0,"physical":0,"size":0x3000,"permissions":3}],
+            "peripherals":[],"decoders":[],"instructions_per_tick":[1,1]
+        });
+        let board = || {
+            let graph: factory::Graph = serde_json::from_value(definition.clone()).unwrap();
+            let mut board = graph
+                .build(
+                    factory::Options::new(RunEngine::Unicorn)
+                        .with_translation_cache_size_bytes(1 << 20),
+                    Bus::new(Mode::Strict),
+                    None,
+                )
+                .unwrap();
+            board.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+            board
+                .configure_armv7a(
+                    0,
+                    Config {
+                        mpidr: 0,
+                        configuration_base: 0xffff0000,
+                        cycles_per_tick: 1,
+                        cache_sizes: None,
+                    },
+                )
+                .unwrap();
+            board
+        };
+        let mut source = board();
+        // LDREX r0,[r2]; MOV r0,#0x5a; STREX r4,r0,[r2].
+        let code = [0xe1920f9fu32, 0xe3a0005a, 0xe1824f90]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        source.write_physical(0x1000, &code).unwrap();
+        source.run_for_instructions(1, 10).unwrap();
+        let bytes = source
+            .checkpoint(None)
+            .unwrap()
+            .export()
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+
+        let mut target = board();
+        let saved = target
+            .import_keyframe(&Checkpoint::from_bytes(&bytes).unwrap())
+            .unwrap();
+        target.restore_keyframe(&saved).unwrap();
+        target.run_for_instructions(2, 10).unwrap();
+        assert_eq!(scalar(target.cpu(0).unwrap(), arm::CORE[4]).unwrap(), 0);
+        let mut stored = [0; 4];
+        target.read_physical(0x2000, &mut stored).unwrap();
+        assert_eq!(u32::from_le_bytes(stored), 0x5a);
     }
     #[cfg(all(
         feature = "dynarmic",
