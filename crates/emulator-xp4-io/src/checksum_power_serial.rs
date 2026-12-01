@@ -21,6 +21,20 @@ pub struct AlarmConfig {
     pub seconds: u8,
 }
 
+/// Declared stock write-backs a peer accepts beyond its inputs and stored words.
+/// Every rule changes no other register and supplies no power effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerRules {
+    /// Plain words: a write stores the value and a read returns the last write.
+    /// They take no part in the retained-word commit. An unwritten word refuses reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stored_registers: Vec<u8>,
+    /// Fixed inputs that accept a write of exactly their declared value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub echo_input_writes: Vec<u8>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -39,10 +53,18 @@ struct State {
     alarm: Option<AlarmConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     armed_seconds: Option<u16>,
+    #[serde(default, skip_serializing_if = "is_default_rules")]
+    rules: PeerRules,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    plain: BTreeMap<u8, u16>,
     edge: u64,
     phase: u8,
     frame: [u8; 4],
     response: u16,
+}
+
+fn is_default_rules(rules: &PeerRules) -> bool {
+    *rules == PeerRules::default()
 }
 
 pub struct ChecksumPowerSerial {
@@ -123,6 +145,8 @@ impl ChecksumPowerSerial {
                 retained_written: BTreeSet::new(),
                 alarm,
                 armed_seconds: None,
+                rules: PeerRules::default(),
+                plain: BTreeMap::new(),
                 edge: 0,
                 phase: 0,
                 frame: [0; 4],
@@ -133,6 +157,32 @@ impl ChecksumPowerSerial {
 }
 
 impl ChecksumPowerSerial {
+    /// Apply declared write-back rules; each must name a register of the right kind.
+    pub fn with_rules(mut self, rules: PeerRules) -> Result<Self, String> {
+        let s = &self.state;
+        let stored: BTreeSet<_> = rules.stored_registers.iter().copied().collect();
+        let echo: BTreeSet<_> = rules.echo_input_writes.iter().copied().collect();
+        if stored.len() != rules.stored_registers.len()
+            || stored.iter().any(|r| {
+                *r > 127
+                    || s.inputs.contains_key(r)
+                    || s.retained_registers.contains(r)
+                    || s.disable_writes.iter().any(|(d, _)| d == r)
+                    || s.rtc.as_ref().is_some_and(|c| c.config.owns(*r))
+                    || s.alarm.is_some_and(|a| a.enable == *r)
+            })
+        {
+            return Err("Plain stored power words require unique free seven-bit registers".into());
+        }
+        if echo.len() != rules.echo_input_writes.len()
+            || echo.iter().any(|r| !s.inputs.contains_key(r))
+        {
+            return Err("Input write-back admissions require unique declared inputs".into());
+        }
+        self.state.rules = rules;
+        Ok(self)
+    }
+
     fn validate_state(&self, state: &State) -> Result<(), String> {
         let s = &self.state;
         if state.kind != s.kind
@@ -152,6 +202,11 @@ impl ChecksumPowerSerial {
                 .iter()
                 .any(|r| !s.retained_registers.contains(r) || !state.stored.contains_key(r))
             || state.alarm != s.alarm
+            || state.rules != s.rules
+            || state
+                .plain
+                .keys()
+                .any(|r| !s.rules.stored_registers.contains(r))
             || (state.armed_seconds.is_some() && state.alarm.is_none())
             || state.phase > 3
         {
@@ -186,7 +241,11 @@ impl Input for ChecksumPowerSerial {
         let reply = match s.phase {
             0 => {
                 s.response = if header & 128 == 0 {
-                    if let Some(rtc) = s.rtc.as_ref().filter(|r| r.config.owns(register)) {
+                    if s.rules.stored_registers.contains(&register) {
+                        *s.plain.get(&register).ok_or_else(|| {
+                            format!("Unwritten plain power word read register{register}")
+                        })?
+                    } else if let Some(rtc) = s.rtc.as_ref().filter(|r| r.config.owns(register)) {
                         rtc.read(register, tick)?
                     } else if s.retained_registers.contains(&register) {
                         *s.stored
@@ -215,7 +274,11 @@ impl Input for ChecksumPowerSerial {
                 }
                 if header & 128 != 0 {
                     let value = u16::from_be_bytes([s.frame[1], s.frame[2]]);
-                    if let Some(rtc) = s.rtc.as_mut().filter(|r| r.config.owns(register)) {
+                    if s.rules.stored_registers.contains(&register) {
+                        // Storage only; no commit, retention or power effect.
+                        s.plain.insert(register, value);
+                        u16::from(s.frame[3])
+                    } else if let Some(rtc) = s.rtc.as_mut().filter(|r| r.config.owns(register)) {
                         if register == rtc.config.control && value == rtc.retained_control_value() {
                             let repeated = rtc.config.idempotent_retained_commit
                                 && rtc.retained_committed()
@@ -251,6 +314,11 @@ impl Input for ChecksumPowerSerial {
                                 ));
                             }
                         };
+                        u16::from(s.frame[3])
+                    } else if s.rules.echo_input_writes.contains(&register)
+                        && s.inputs.get(&register) == Some(&value)
+                    {
+                        // Stock writes back the value it read; nothing changes.
                         u16::from(s.frame[3])
                     } else if s.disable_writes.contains(&(register, value)) {
                         // No countdown/alarm is implemented or armed. A declared
@@ -362,6 +430,68 @@ mod tests {
     }
     fn frame(peer: &mut ChecksumPowerSerial, bytes: [u16; 4]) -> Result<Vec<u16>, String> {
         bytes.into_iter().map(|b| peer.exchange(8, b, 0)).collect()
+    }
+
+    #[test]
+    fn plain_words_store_writes_and_refuse_unwritten_reads() {
+        let (peer, _gpio) = selected();
+        let mut peer = peer
+            .with_rules(PeerRules {
+                stored_registers: vec![20],
+                ..PeerRules::default()
+            })
+            .unwrap();
+        assert!(
+            frame(&mut peer, packet(20, 0))
+                .unwrap_err()
+                .contains("Unwritten plain power word read register20")
+        );
+        frame(&mut peer, packet(0x80 | 20, 0x0097)).unwrap();
+        assert_eq!(frame(&mut peer, packet(20, 0)).unwrap()[1..3], [0x00, 0x97]);
+        assert_eq!(peer.save()["plain"], serde_json::json!({"20": 0x97}));
+        let saved = peer.checkpoint().unwrap();
+        peer.validate_checkpoint(&saved).unwrap();
+    }
+
+    #[test]
+    fn input_echo_accepts_only_the_declared_value() {
+        let (peer, _gpio) = selected();
+        let mut peer = peer
+            .with_rules(PeerRules {
+                echo_input_writes: vec![18],
+                ..PeerRules::default()
+            })
+            .unwrap();
+        frame(&mut peer, packet(0x80 | 18, 0x1234)).unwrap();
+        assert_eq!(frame(&mut peer, packet(18, 0)).unwrap()[1..3], [0x12, 0x34]);
+        assert_eq!(
+            frame(&mut peer, packet(0x80 | 18, 0x1235)).unwrap_err(),
+            "Unsupported checksum power SPI write register18 value0x1235"
+        );
+    }
+
+    #[test]
+    fn rules_refuse_registers_of_the_wrong_kind() {
+        for rules in [
+            PeerRules {
+                stored_registers: vec![18],
+                ..PeerRules::default()
+            },
+            PeerRules {
+                stored_registers: vec![128],
+                ..PeerRules::default()
+            },
+            PeerRules {
+                echo_input_writes: vec![19],
+                ..PeerRules::default()
+            },
+            PeerRules {
+                echo_input_writes: vec![18, 18],
+                ..PeerRules::default()
+            },
+        ] {
+            assert!(selected().0.with_rules(rules).is_err());
+        }
     }
 
     #[test]
@@ -544,6 +674,7 @@ mod tests {
             initial_control: 0,
             initial_seconds: 0,
             ticks_per_second: 10,
+            initial_staged_word: None,
             stage_readback: false,
             idempotent_retained_commit: false,
         };
@@ -591,6 +722,7 @@ mod tests {
             initial_control: 0,
             initial_seconds: 0,
             ticks_per_second: 1,
+            initial_staged_word: Some(0xffff),
             stage_readback: true,
             idempotent_retained_commit: true,
         };
@@ -619,6 +751,12 @@ mod tests {
                 .map(|b| peer.exchange(8, b, tick))
                 .collect()
         };
+        for register in [103, 104] {
+            assert_eq!(
+                &transaction(&mut peer, register, 0, false, 0).unwrap()[1..3],
+                &[0xff, 0xff]
+            );
+        }
         transaction(&mut peer, 103, 0x1234, true, 0).unwrap();
         transaction(&mut peer, 104, 0x5678, true, 0).unwrap();
         transaction(&mut peer, 100, 0x202, true, 0).unwrap();
