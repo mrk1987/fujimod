@@ -11,6 +11,10 @@
     "size": 51081780,
     "sha256": "141e8c3882dd456d3b954fd1dd3681b86e7d001f617dca2fb8d8dfd4f7eede53"
   },
+  "dram_address_space": {
+    "limit_bytes": 2147483648,
+    "basis": "The X-S10 3.11 memory plan allocates its frame buffers downward from 0x80000000: buffer descriptor tables at 0x02681edc (0x7fa00000+0x600000), 0x0268359c and 0x0267b924 (0x7f98c000+0x674000) and 0x02684700 (0x7f700000+0x900000) all end exactly at 0x80000000, and the movie buffer plan at 0x02698380 reaches 0x7c361000. The software-visible DRAM space therefore ends at 0x80000000. This is the firmware's own memory-plan extent, not an installed-capacity claim: the body's measured installed DRAM is 1 GiB (dram_bytes), read from a running X-S10 3.11 whose live L1 table maps 0x0..0x40000000. Static evidence: X-S10 3.11 ELF buffer descriptor tables (scan_memplan_extent.py / dump_memplan.py)."
+  },
   "boot_rom": {
     "content": {
       "size": 32768,
