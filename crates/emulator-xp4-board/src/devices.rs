@@ -428,6 +428,7 @@ impl Devices {
         rtc: Option<fujimod_emulator_xp4_io::rtc::StagedConfig>,
         retained_registers: Vec<u8>,
         alarm: Option<fujimod_emulator_xp4_io::checksum_power_serial::AlarmConfig>,
+        rules: Option<fujimod_emulator_xp4_io::checksum_power_serial::PeerRules>,
     ) -> Result<(), String> {
         let pins = self
             .pins
@@ -446,6 +447,10 @@ impl Devices {
             retained_registers,
             alarm,
         )?;
+        let part = match rules {
+            Some(rules) => part.with_rules(rules)?,
+            None => part,
+        };
         self.spi_input(base, Box::new(part))
     }
 

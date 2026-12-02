@@ -86,6 +86,7 @@ pub(crate) fn build(
         xp4_lens_link,
         checksum_power_spi,
         checksum_power_alarm,
+        checksum_power_rules,
         imaging,
         imaging_frame_start_pulse,
         sensor_single_read_descriptor,
@@ -605,6 +606,9 @@ pub(crate) fn build(
     if checksum_power_alarm.is_some() && checksum_power_spi.is_none() {
         return Err("A power alarm requires the checksum power SPI peer".into());
     }
+    if checksum_power_rules.is_some() && checksum_power_spi.is_none() {
+        return Err("Power peer rules require the checksum power SPI peer".into());
+    }
     if let Some((base, idle, port, pin, high, inputs, disable_writes, rtc, retained_registers)) =
         checksum_power_spi
     {
@@ -621,6 +625,7 @@ pub(crate) fn build(
                 rtc,
                 retained_registers,
                 checksum_power_alarm,
+                checksum_power_rules,
             )?;
     }
     if let Some(config) = stabilizer_link {
