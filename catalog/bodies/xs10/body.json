@@ -89,6 +89,14 @@
           "signal_shift": 2
         }
       },
+      "xp4_storage_dma_audio": {
+        "basis": "X-S10 3.11 movie mode starts storage DMA channel 4 from the serial audio port 0 receive FIFO 0xfff4f000 into RAM in 0x1680-byte (5760) blocks on a linked descriptor list (+0x24 bit 0). Emulator: the strict dial-to-movie run refuses channel 4's start (Unsupported XP4 DMA extent/repeat: channel 4, 5760 bytes, next 0x19de2c1, from 0xfff4f000 to 0x6b92000, config 0x20f04/0x20f00); a dial-only run reproduces it at the same point, so movie entry itself starts the audio ring. Static: the movie audio manager builds 0x1680-byte blocks (0x0128882c) into a ring at 0x019de280 (0x012898cc), per-stream stride 0x19e0, descriptor stride 0x30, link word (addr>>4)<<4|1 (0x011db764); the serial audio port TX getter returns 0xfff4f004 + 0x29000*port (0x011d7308), the same port layout as X-T3/X-T4. Inference (not measured on X-S10): bytes_per_second 384000 = 48 kHz x two 32-bit slots, matching the 5760 = 720 frames x 8 bytes block geometry and the sibling X-T3/X-T4 audio scheme; irq_at_end true follows the sibling driver that polls block position and treats the channel IRQ as list-end. The 48 kHz rate and interrupt policy are not confirmed in X-S10 disassembly. Channel 4 only: channels 7/8 are added if a later run refuses them.",
+        "channels": [
+          4
+        ],
+        "bytes_per_second": 384000,
+        "irq_at_end": true
+      },
       "serial_flash": {
         "basis": "64 MiB NOR with manufacturer 0x20, as in the loader handoff of a running X-S10 3.11, whose flash aperture repeats after 64 MiB. The memory-type and capacity bytes (0xbb, 0x20) are unmeasured; the manufacturer is also declared in the loader handoff.",
         "contents": "registered-update",
