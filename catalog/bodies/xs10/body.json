@@ -132,7 +132,7 @@
           "basis": "Declared catalog input.",
           "level": "low",
           "power_checksum_registers": {
-            "basis": "Four-byte checksum transport; synthetic status inputs and unset RTC. Registers 2 and 14 read 0x0000 and 0x0011, physical service-mode samples stable over five seconds (register 14 with the headphone field clear); writes to register 2 refuse. One physical X-S10 3.11 SD startup with USB attached, read passively at the stock callers without added transactions, supplies these fixed inputs: register 25 reads 0x0018 at the initializer and the status waiter, registers 37 and 38 read zero, and the status poller reads register 3 as 0x01be and register 4 as 0x02c6. They are single samples, not laws. Stored words initially read zero. Clock loads preserve retained validity. Control reads retain the load strobe through the declared set window, refuse the unresolved interval, then clear it. After fresh writes to every retained word, the declared validity update latches without a clock reload or persistence effect. Independent control operations and alarm enables refuse.",
+            "basis": "Four-byte checksum transport; synthetic status inputs and unset RTC. Registers 2 and 14 read 0x0000 and 0x0011, physical service-mode samples stable over five seconds (register 14 with the headphone field clear); writes to register 2 refuse. One physical X-S10 3.11 SD startup with USB attached, read passively at the stock callers without added transactions, supplies these fixed inputs: register 25 reads 0x0018 at the initializer and the status waiter, registers 37 and 38 read zero, and the status poller reads register 3 as 0x01be and register 4 as 0x02c6. They are single samples, not laws. Stored words initially read zero. The retained words 42-45 are the settings profile header: the stock loader 0x1294498 reads them as four halfwords through 0x1201540 (0x1294550, 0x129455c, 0x1294568, 0x1294574) into 0x1add938, checksums bytes 0..6 against byte 7 and requires byte 6 = 0xaa, so they are declared zero like the X-E4 header registers and the board serves a requested profile header there. Clock loads preserve retained validity. Control reads retain the load strobe through the declared set window, refuse the unresolved interval, then clear it. After fresh writes to every retained word, the declared validity update latches without a clock reload or persistence effect. Independent control operations and alarm enables refuse.",
             "chip_select": {
               "active_high": true,
               "pin": 5,
@@ -153,7 +153,11 @@
               "3": 446,
               "37": 0,
               "38": 0,
-              "4": 710
+              "4": 710,
+              "42": 0,
+              "43": 0,
+              "44": 0,
+              "45": 0
             },
             "retained_registers": [
               42,
